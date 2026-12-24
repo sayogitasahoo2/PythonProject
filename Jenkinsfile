@@ -8,14 +8,18 @@ pipeline {
   }
 
   environment {
-    REGISTRY_HOST  = 'docker.io'
-    IMAGE_NAME     = 'python-app'
-    GCP_PROJECT_ID = 'project-c36e7c59-bf2d-4942-8f5'
-    GKE_CLUSTER    = 'gke-jenkins'
-    GKE_LOCATION   = 'us-central1-a'
-    GKE_NAMESPACE  = 'jenkins-deploy'
-    GKE_DEPLOYMENT = 'python-app'
-    K8S_MANIFEST   = 'k8s/deployment.yaml'
+    REGISTRY_HOST   = 'docker.io'
+    IMAGE_NAME      = 'python-app'
+    GCP_PROJECT_ID  = 'project-c36e7c59-bf2d-4942-8f5'
+    GCP_PROJECT_NUM = '829831148343'
+    WIF_POOL_ID     = 'github-pool'
+    WIF_PROVIDER_ID = 'github-oidc'
+    GCP_SA_EMAIL    = 'jenkins-gke-deployer@project-c36e7c59-bf2d-4942-8f5.iam.gserviceaccount.com'
+    GKE_CLUSTER     = 'gke-jenkins'
+    GKE_LOCATION    = 'us-central1-a'
+    GKE_NAMESPACE   = 'jenkins-deploy'
+    GKE_DEPLOYMENT  = 'python-app'
+    K8S_MANIFEST    = 'k8s/deployment.yaml'
   }
 
   stages {
@@ -57,40 +61,69 @@ pipeline {
             usernameVariable: 'REG_USER',
             passwordVariable: 'REG_PASS'
           ),
-          file(credentialsId: 'gke-kubeconfig', variable: 'KUBECONFIG'),
-          file(credentialsId: 'jenkins-wif-creds', variable: 'WIF_CREDS')
+          file(credentialsId: 'gke-kubeconfig', variable: 'BASE_KUBECONFIG'),
+          string(credentialsId: 'jenkins-oidc-token', variable: 'OIDC_JWT')
         ]) {
           sh '''
             set -euo pipefail
             export PATH="$PATH:/usr/lib/google-cloud-sdk/bin:/opt/google-cloud-sdk/bin"
-            export CLOUDSDK_CONFIG="${WORKSPACE}/.gcloud_deploy"
-            export CLOUDSDK_CORE_PROJECT="$GCP_PROJECT_ID"
-            export CLOUDSDK_CORE_DISABLE_PROMPTS=1
 
-            mkdir -p "$CLOUDSDK_CONFIG"
-            chmod 700 "$CLOUDSDK_CONFIG"
+            WORK_AUTH="${WORKSPACE}/.gke_auth"
+            mkdir -p "$WORK_AUTH"
+            chmod 700 "$WORK_AUTH"
 
-            # Stage WIF credential config inside workspace for gcloud / ADC / gke-gcloud-auth-plugin
-            cp "$WIF_CREDS" "${CLOUDSDK_CONFIG}/wif-creds.json"
-            chmod 600 "${CLOUDSDK_CONFIG}/wif-creds.json"
+            # 1. Exchange OIDC JWT for a GCP STS token (keyless WIF)
+            AUDIENCE="//iam.googleapis.com/projects/${GCP_PROJECT_NUM}/locations/global/workloadIdentityPools/${WIF_POOL_ID}/providers/${WIF_PROVIDER_ID}"
+            STS_TOKEN=$(curl -sf -X POST "https://sts.googleapis.com/v1/token" \
+              -H "Content-Type: application/json" \
+              -d "{
+                \"grantType\": \"urn:ietf:params:oauth:grant-type:token-exchange\",
+                \"audience\": \"${AUDIENCE}\",
+                \"scope\": \"https://www.googleapis.com/auth/cloud-platform\",
+                \"requestedTokenType\": \"urn:ietf:params:oauth:token-type:access_token\",
+                \"subjectToken\": \"${OIDC_JWT}\",
+                \"subjectTokenType\": \"urn:ietf:params:oauth:token-type:jwt\"
+              }" | python3 -c "import sys, json; print(json.load(sys.stdin)['access_token'])")
 
-            export GOOGLE_APPLICATION_CREDENTIALS="${CLOUDSDK_CONFIG}/wif-creds.json"
-            export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE="${CLOUDSDK_CONFIG}/wif-creds.json"
+            # 2. Impersonate jenkins-gke-deployer service account to get a short-lived GCP access token
+            GCP_ACCESS_TOKEN=$(curl -sf -X POST \
+              "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${GCP_SA_EMAIL}:generateAccessToken" \
+              -H "Authorization: Bearer ${STS_TOKEN}" \
+              -H "Content-Type: application/json" \
+              -d '{"scope": ["https://www.googleapis.com/auth/cloud-platform"]}' \
+              | python3 -c "import sys, json; print(json.load(sys.stdin)['accessToken'])")
 
-            # Verify gcloud recognizes an active/impersonated WIF account
-            gcloud auth list || true
+            # 3. Build a standalone kubeconfig with static bearer token (bypasses gke-gcloud-auth-plugin)
+            export KUBECONFIG="${WORK_AUTH}/kubeconfig"
+            cp "$BASE_KUBECONFIG" "$KUBECONFIG"
+            chmod 600 "$KUBECONFIG"
 
-            # Refresh kubeconfig against the current GKE endpoint (136.71.204.243) if gcloud is authenticated
-            if gcloud auth list --filter=status:ACTIVE --format="value(account)" | grep -q .; then
-              gcloud container clusters get-credentials "$GKE_CLUSTER" \
-                --zone="$GKE_LOCATION" \
-                --project="$GCP_PROJECT_ID"
-            else
-              echo "ERROR: No active gcloud account from jenkins-wif-creds. Verify it is a WIF external_account JSON created via 'gcloud iam workload-identity-pools create-cred-config'."
-              exit 1
-            fi
+            CONTEXT_NAME=$(kubectl config current-context)
+            CLUSTER_NAME=$(kubectl config view -o jsonpath="{.contexts[?(@.name==\"${CONTEXT_NAME}\")].context.cluster}")
+            SERVER_URL=$(kubectl config view -o jsonpath="{.clusters[?(@.name==\"${CLUSTER_NAME}\")].cluster.server}")
+            CA_DATA=$(kubectl config view --raw -o jsonpath="{.clusters[?(@.name==\"${CLUSTER_NAME}\")].cluster.certificate-authority-data}")
 
-            kubectl config current-context
+            cat > "$KUBECONFIG" <<EOF
+apiVersion: v1
+kind: Config
+current-context: gke-wif-deploy
+clusters:
+- name: gke-jenkins
+  cluster:
+    server: ${SERVER_URL}
+    certificate-authority-data: ${CA_DATA}
+contexts:
+- name: gke-wif-deploy
+  context:
+    cluster: gke-jenkins
+    user: wif-deployer
+users:
+- name: wif-deployer
+  user:
+    token: ${GCP_ACCESS_TOKEN}
+EOF
+
+            # 4. Deploy to GKE
             kubectl create namespace "$GKE_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
             kubectl apply -f "$K8S_MANIFEST" -n "$GKE_NAMESPACE"
 
@@ -114,7 +147,7 @@ pipeline {
     always {
       sh '''
         docker logout "$REGISTRY_HOST" >/dev/null 2>&1 || true
-        rm -rf .gcloud_deploy || true
+        rm -rf .gke_auth .gcloud_deploy || true
       '''
     }
   }
