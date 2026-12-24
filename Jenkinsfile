@@ -11,15 +11,13 @@ pipeline {
     REGISTRY_HOST   = 'docker.io'
     IMAGE_NAME      = 'python-app'
     GCP_PROJECT_ID  = 'project-c36e7c59-bf2d-4942-8f5'
-    GCP_PROJECT_NUM = '829831148343'
-    WIF_POOL_ID     = 'github-pool'
-    WIF_PROVIDER_ID = 'github-oidc'
     GCP_SA_EMAIL    = 'jenkins-gke-deployer@project-c36e7c59-bf2d-4942-8f5.iam.gserviceaccount.com'
     GKE_CLUSTER     = 'gke-jenkins'
     GKE_LOCATION    = 'us-central1-a'
     GKE_NAMESPACE   = 'jenkins-deploy'
     GKE_DEPLOYMENT  = 'python-app'
     K8S_MANIFEST    = 'k8s/deployment.yaml'
+    AUTH_DIR        = '/var/jenkins_home/workspace/GKE-connection/.gke_auth'
   }
 
   stages {
@@ -62,68 +60,46 @@ pipeline {
             passwordVariable: 'REG_PASS'
           ),
           file(credentialsId: 'gke-kubeconfig', variable: 'BASE_KUBECONFIG'),
+          file(credentialsId: 'jenkins-wif-creds', variable: 'WIF_CREDS'),
           string(credentialsId: 'jenkins-oidc-token', variable: 'OIDC_JWT')
         ]) {
           sh '''#!/usr/bin/env bash
             set -euo pipefail
             export PATH="$PATH:/usr/lib/google-cloud-sdk/bin:/opt/google-cloud-sdk/bin"
 
-            WORK_AUTH="${WORKSPACE}/.gke_auth"
-            mkdir -p "$WORK_AUTH"
-            chmod 700 "$WORK_AUTH"
+            mkdir -p "$AUTH_DIR"
+            chmod 700 "$AUTH_DIR"
 
-            JWT_SEGMENTS=$(printf '%s' "$OIDC_JWT" | awk -F'.' '{print NF}')
-            echo "OIDC JWT segments: ${JWT_SEGMENTS}"
-            if [ "$JWT_SEGMENTS" -ne 3 ]; then
-              echo "ERROR: jenkins-oidc-token is not a 3-part JWT."
-              exit 1
-            fi
+            # 1. Stage OIDC JWT at the exact path referenced by wif-creds.json
+            OIDC_JWT_PATH="${AUTH_DIR}/oidc.jwt"
+            printf '%s' "$OIDC_JWT" > "$OIDC_JWT_PATH"
+            chmod 600 "$OIDC_JWT_PATH"
 
-            AUDIENCE="//iam.googleapis.com/projects/${GCP_PROJECT_NUM}/locations/global/workloadIdentityPools/${WIF_POOL_ID}/providers/${WIF_PROVIDER_ID}"
-            STS_HTTP=$(curl -sS -o "${WORK_AUTH}/sts_resp.json" -w "%{http_code}" \
-              -X POST "https://sts.googleapis.com/v1/token" \
-              -H "Content-Type: application/json" \
-              -d "{
-                \"grantType\": \"urn:ietf:params:oauth:grant-type:token-exchange\",
-                \"audience\": \"${AUDIENCE}\",
-                \"scope\": \"https://www.googleapis.com/auth/cloud-platform\",
-                \"requestedTokenType\": \"urn:ietf:params:oauth:token-type:access_token\",
-                \"subjectToken\": \"${OIDC_JWT}\",
-                \"subjectTokenType\": \"urn:ietf:params:oauth:token-type:jwt\"
-              }")
+            # 2. Stage WIF external_account credential config and configure gcloud/ADC
+            WIF_JSON_PATH="${AUTH_DIR}/wif-creds.json"
+            cp "$WIF_CREDS" "$WIF_JSON_PATH"
+            chmod 600 "$WIF_JSON_PATH"
 
-            echo "STS HTTP status: ${STS_HTTP}"
-            if [ "$STS_HTTP" -lt 200 ] || [ "$STS_HTTP" -ge 300 ]; then
-              echo "STS error body:"
-              cat "${WORK_AUTH}/sts_resp.json"
-              exit 1
-            fi
+            export CLOUDSDK_CONFIG="${AUTH_DIR}/gcloud_cfg"
+            export CLOUDSDK_CORE_PROJECT="$GCP_PROJECT_ID"
+            export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+            export GOOGLE_APPLICATION_CREDENTIALS="$WIF_JSON_PATH"
+            export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE="$WIF_JSON_PATH"
+            mkdir -p "$CLOUDSDK_CONFIG"
+            chmod 700 "$CLOUDSDK_CONFIG"
 
-            STS_TOKEN=$(python3 -c "import json, sys; print(json.load(open(sys.argv[1]))['access_token'])" "${WORK_AUTH}/sts_resp.json")
+            # Verify ADC / WIF token exchange can mint a GCP access token
+            GCP_ACCESS_TOKEN=$(gcloud auth application-default print-access-token)
 
-            IAM_HTTP=$(curl -sS -o "${WORK_AUTH}/iam_resp.json" -w "%{http_code}" \
-              -X POST "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/${GCP_SA_EMAIL}:generateAccessToken" \
-              -H "Authorization: Bearer ${STS_TOKEN}" \
-              -H "Content-Type: application/json" \
-              -d '{"scope": ["https://www.googleapis.com/auth/cloud-platform"]}')
+            # 3. Build standalone bearer-token kubeconfig from BASE_KUBECONFIG
+            export KUBECONFIG="${AUTH_DIR}/kubeconfig"
+            cp "$BASE_KUBECONFIG" "${AUTH_DIR}/base_kubeconfig"
+            chmod 600 "${AUTH_DIR}/base_kubeconfig" "$KUBECONFIG"
 
-            echo "IAMCredentials HTTP status: ${IAM_HTTP}"
-            if [ "$IAM_HTTP" -lt 200 ] || [ "$IAM_HTTP" -ge 300 ]; then
-              echo "IAMCredentials error body:"
-              cat "${WORK_AUTH}/iam_resp.json"
-              exit 1
-            fi
-
-            GCP_ACCESS_TOKEN=$(python3 -c "import json, sys; print(json.load(open(sys.argv[1]))['accessToken'])" "${WORK_AUTH}/iam_resp.json")
-
-            export KUBECONFIG="${WORK_AUTH}/kubeconfig"
-            cp "$BASE_KUBECONFIG" "${WORK_AUTH}/base_kubeconfig"
-            chmod 600 "${WORK_AUTH}/base_kubeconfig" "$KUBECONFIG"
-
-            CONTEXT_NAME=$(KUBECONFIG="${WORK_AUTH}/base_kubeconfig" kubectl config current-context)
-            CLUSTER_NAME=$(KUBECONFIG="${WORK_AUTH}/base_kubeconfig" kubectl config view -o jsonpath="{.contexts[?(@.name==\"${CONTEXT_NAME}\")].context.cluster}")
-            SERVER_URL=$(KUBECONFIG="${WORK_AUTH}/base_kubeconfig" kubectl config view -o jsonpath="{.clusters[?(@.name==\"${CLUSTER_NAME}\")].cluster.server}")
-            CA_DATA=$(KUBECONFIG="${WORK_AUTH}/base_kubeconfig" kubectl config view --raw -o jsonpath="{.clusters[?(@.name==\"${CLUSTER_NAME}\")].cluster.certificate-authority-data}")
+            CONTEXT_NAME=$(KUBECONFIG="${AUTH_DIR}/base_kubeconfig" kubectl config current-context)
+            CLUSTER_NAME=$(KUBECONFIG="${AUTH_DIR}/base_kubeconfig" kubectl config view -o jsonpath="{.contexts[?(@.name==\"${CONTEXT_NAME}\")].context.cluster}")
+            SERVER_URL=$(KUBECONFIG="${AUTH_DIR}/base_kubeconfig" kubectl config view -o jsonpath="{.clusters[?(@.name==\"${CLUSTER_NAME}\")].cluster.server}")
+            CA_DATA=$(KUBECONFIG="${AUTH_DIR}/base_kubeconfig" kubectl config view --raw -o jsonpath="{.clusters[?(@.name==\"${CLUSTER_NAME}\")].cluster.certificate-authority-data}")
 
             cat > "$KUBECONFIG" <<EOF
 apiVersion: v1
@@ -146,6 +122,7 @@ users:
 EOF
             chmod 600 "$KUBECONFIG"
 
+            # 4. Deploy to GKE
             kubectl create namespace "$GKE_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
             kubectl apply -f "$K8S_MANIFEST" -n "$GKE_NAMESPACE"
 
@@ -169,7 +146,7 @@ EOF
     always {
       sh '''#!/usr/bin/env bash
         docker logout "$REGISTRY_HOST" >/dev/null 2>&1 || true
-        rm -rf .gke_auth .gcloud_deploy || true
+        rm -rf /var/jenkins_home/workspace/GKE-connection/.gke_auth .gke_auth .gcloud_deploy || true
       '''
     }
   }
