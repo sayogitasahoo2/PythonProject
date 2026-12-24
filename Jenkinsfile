@@ -70,9 +70,25 @@ pipeline {
             mkdir -p "$CLOUDSDK_CONFIG"
             chmod 700 "$CLOUDSDK_CONFIG"
 
-            # Authenticate non-interactively via Workload Identity Federation config
-            gcloud auth login --cred-file="$WIF_CREDS" --brief --quiet
-            gcloud auth list
+            # Stage WIF credential config inside workspace for gcloud / ADC / gke-gcloud-auth-plugin
+            cp "$WIF_CREDS" "${CLOUDSDK_CONFIG}/wif-creds.json"
+            chmod 600 "${CLOUDSDK_CONFIG}/wif-creds.json"
+
+            export GOOGLE_APPLICATION_CREDENTIALS="${CLOUDSDK_CONFIG}/wif-creds.json"
+            export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE="${CLOUDSDK_CONFIG}/wif-creds.json"
+
+            # Verify gcloud recognizes an active/impersonated WIF account
+            gcloud auth list || true
+
+            # Refresh kubeconfig against the current GKE endpoint (136.71.204.243) if gcloud is authenticated
+            if gcloud auth list --filter=status:ACTIVE --format="value(account)" | grep -q .; then
+              gcloud container clusters get-credentials "$GKE_CLUSTER" \
+                --zone="$GKE_LOCATION" \
+                --project="$GCP_PROJECT_ID"
+            else
+              echo "ERROR: No active gcloud account from jenkins-wif-creds. Verify it is a WIF external_account JSON created via 'gcloud iam workload-identity-pools create-cred-config'."
+              exit 1
+            fi
 
             kubectl config current-context
             kubectl create namespace "$GKE_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
