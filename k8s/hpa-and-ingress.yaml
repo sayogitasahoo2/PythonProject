@@ -1,0 +1,62 @@
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: python-app
+  namespace: jenkins-deploy
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: python-app
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+
+apiVersion: networking.gke.io/v1
+kind: ManagedCertificate
+metadata:
+  name: python-app-cert
+  namespace: jenkins-deploy
+spec:
+  domains:
+    - python-app.example.com
+
+apiVersion: networking.gke.io/v1beta1
+kind: FrontendConfig
+metadata:
+  name: python-app-frontend-config
+  namespace: jenkins-deploy
+spec:
+  redirectToHttps:
+    enabled: true
+    responseCodeName: "301"
+  sslPolicy: python-app-tls12-policy
+
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: python-app
+  namespace: jenkins-deploy
+  annotations:
+    kubernetes.io/ingress.class: gce
+    kubernetes.io/ingress.global-static-ip-name: python-app-static-ip
+    networking.gke.io/managed-certificates: python-app-cert
+    networking.gke.io/v1beta1.FrontendConfig: python-app-frontend-config
+spec:
+  rules:
+    - host: python-app.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: python-app
+                port:
+                  number: 80

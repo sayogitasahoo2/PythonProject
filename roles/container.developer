@@ -1,0 +1,6 @@
+export PROJECT_ID="project-c36e7c59-bf2d-4942-8f5"
+export SA_EMAIL="jenkins-gke-deployer@${PROJECT_ID}.iam.gserviceaccount.com"
+
+gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+  --member="serviceAccount:${SA_EMAIL}" \
+  --role="roles/container.clusterAdmin"

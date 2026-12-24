@@ -1,0 +1,39 @@
+apiVersion: cloud.google.com/v1
+kind: BackendConfig
+metadata:
+  name: python-app-backend-config
+  namespace: jenkins-deploy
+spec:
+  timeoutSec: 60
+  connectionDraining:
+    drainingTimeoutSec: 30
+  securityPolicy:
+    name: python-app-armor-policy
+  healthCheck:
+    checkIntervalSec: 10
+    timeoutSec: 5
+    healthyThreshold: 2
+    unhealthyThreshold: 3
+    type: HTTP
+    requestPath: /health
+    port: 8000
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: python-app
+  namespace: jenkins-deploy
+  labels:
+    app: python-app
+  annotations:
+    cloud.google.com/neg: '{"ingress": true}'
+    cloud.google.com/backend-config: '{"default": "python-app-backend-config"}'
+spec:
+  type: ClusterIP
+  selector:
+    app: python-app
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8000
+      protocol: TCP
