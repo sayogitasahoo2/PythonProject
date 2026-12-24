@@ -42,7 +42,7 @@ pipeline {
             passwordVariable: 'REG_PASS'
           )
         ]) {
-          sh '''
+          sh '''#!/usr/bin/env bash
             set -euo pipefail
             echo "$REG_PASS" | docker login "$REGISTRY_HOST" -u "$REG_USER" --password-stdin
             FULL_IMAGE="${REGISTRY_HOST}/${REG_USER}/${IMAGE_NAME}:${IMAGE_TAG}"
@@ -64,7 +64,7 @@ pipeline {
           file(credentialsId: 'gke-kubeconfig', variable: 'BASE_KUBECONFIG'),
           string(credentialsId: 'jenkins-oidc-token', variable: 'OIDC_JWT')
         ]) {
-          sh '''
+          sh '''#!/usr/bin/env bash
             set -euo pipefail
             export PATH="$PATH:/usr/lib/google-cloud-sdk/bin:/opt/google-cloud-sdk/bin"
 
@@ -72,7 +72,7 @@ pipeline {
             mkdir -p "$WORK_AUTH"
             chmod 700 "$WORK_AUTH"
 
-            JWT_SEGMENTS=$(awk -F'.' '{print NF}' <<< "$OIDC_JWT")
+            JWT_SEGMENTS=$(printf '%s' "$OIDC_JWT" | awk -F'.' '{print NF}')
             echo "OIDC JWT segments: ${JWT_SEGMENTS}"
             if [ "$JWT_SEGMENTS" -ne 3 ]; then
               echo "ERROR: jenkins-oidc-token is not a 3-part JWT."
@@ -167,7 +167,7 @@ EOF
 
   post {
     always {
-      sh '''
+      sh '''#!/usr/bin/env bash
         docker logout "$REGISTRY_HOST" >/dev/null 2>&1 || true
         rm -rf .gke_auth .gcloud_deploy || true
       '''
