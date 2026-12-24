@@ -1,0 +1,120 @@
+name: Automated GKE Provision & Deploy
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'app/**'
+      - 'k8s/**'
+      - 'Dockerfile'
+      - 'main.py'
+      - '.github/workflows/gke-auto.yml'
+  workflow_dispatch:
+    inputs:
+      jenkins_cidr:
+        description: 'CIDR to keep in GKE master authorized networks'
+        default: '13.203.154.11/32'
+        required: false
+      create_if_missing:
+        description: 'Create gke-jenkins if it does not exist'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+        default: 'true'
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: gke-auto-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  GCP_PROJECT_ID: project-c36e7c59-bf2d-4942-8f5
+  GKE_CLUSTER: gke-jenkins
+  GKE_LOCATION: us-central1-a
+  GKE_NAMESPACE: jenkins-deploy
+
+jobs:
+  provision-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to GCP via Workload Identity Federation
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: projects/829831148343/locations/global/workloadIdentityPools/github-pool/providers/github-oidc
+          service_account: jenkins-gke-deployer@project-c36e7c59-bf2d-4942-8f5.iam.gserviceaccount.com
+
+      - name: Set up gcloud CLI
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Ensure GKE cluster and master authorized networks
+        env:
+          JENKINS_CIDR: ${{ inputs.jenkins_cidr || '13.203.154.11/32' }}
+          CREATE_IF_MISSING: ${{ inputs.create_if_missing || 'true' }}
+        run: |
+          set -euo pipefail
+
+          if gcloud container clusters describe "$GKE_CLUSTER" \
+               --zone="$GKE_LOCATION" \
+               --project="$GCP_PROJECT_ID" >/dev/null 2>&1; then
+            echo "Cluster $GKE_CLUSTER already exists in $GKE_LOCATION."
+
+            if [ -n "$JENKINS_CIDR" ]; then
+              EXISTING_CIDRS=$(gcloud container clusters describe "$GKE_CLUSTER" \
+                --zone="$GKE_LOCATION" \
+                --project="$GCP_PROJECT_ID" \
+                --format="value(masterAuthorizedNetworksConfig.cidrBlocks[].cidrBlock)" \
+                | tr '\n' ',' | sed 's/,$//')
+
+              MERGED_CIDRS=$(printf '%s,%s\n' "$EXISTING_CIDRS" "$JENKINS_CIDR" \
+                | tr ',' '\n' | awk 'NF && !seen[$0]++' | paste -sd ',' -)
+
+              echo "Updating master authorized networks: $MERGED_CIDRS"
+              gcloud container clusters update "$GKE_CLUSTER" \
+                --zone="$GKE_LOCATION" \
+                --project="$GCP_PROJECT_ID" \
+                --enable-master-authorized-networks \
+                --master-authorized-networks="$MERGED_CIDRS"
+            fi
+          elif [ "$CREATE_IF_MISSING" = "true" ]; then
+            echo "Creating cluster $GKE_CLUSTER in $GKE_LOCATION..."
+            gcloud container clusters create "$GKE_CLUSTER" \
+              --zone="$GKE_LOCATION" \
+              --project="$GCP_PROJECT_ID" \
+              --num-nodes=2 \
+              --machine-type=e2-medium \
+              --enable-master-authorized-networks \
+              --master-authorized-networks="$JENKINS_CIDR"
+          else
+            echo "ERROR: Cluster $GKE_CLUSTER not found and create_if_missing=false" >&2
+            exit 1
+          fi
+
+          gcloud container clusters describe "$GKE_CLUSTER" \
+            --zone="$GKE_LOCATION" \
+            --project="$GCP_PROJECT_ID" \
+            --format="table(name,status,endpoint,masterAuthorizedNetworksConfig.enabled,masterAuthorizedNetworksConfig.cidrBlocks[].cidrBlock)"
+
+      - name: Install gke-gcloud-auth-plugin and kubectl
+        run: |
+          set -euo pipefail
+          gcloud components install gke-gcloud-auth-plugin kubectl --quiet
+
+      - name: Deploy python-app to GKE
+        run: |
+          set -euo pipefail
+          gcloud container clusters get-credentials "$GKE_CLUSTER" \
+            --zone="$GKE_LOCATION" \
+            --project="$GCP_PROJECT_ID"
+
+          kubectl create namespace "$GKE_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+          kubectl apply -n "$GKE_NAMESPACE" -f k8s/
+          kubectl rollout status deployment/python-app -n "$GKE_NAMESPACE" --timeout=300s
+          kubectl get pods,svc,ingress -n "$GKE_NAMESPACE"
