@@ -1,84 +1,105 @@
 pipeline {
-  agent none
-  parameters {
-    string(name: 'GCP_PROJECT_ID', defaultValue: 'project-c36e7c59-bf2d-4942-8f5', description: '')
-    string(name: 'GKE_CLUSTER', defaultValue: 'gke-jenkins', description: '')
-    string(name: 'GKE_LOCATION', defaultValue: 'us-central1-a', description: '')
-    string(name: 'GKE_NAMESPACE', defaultValue: 'jenkins-deploy', description: '')
-    choice(name: 'GCP_AUTH_MODE', choices: ['WIF', 'KEY_FILE'], description: '')
-    booleanParam(name: 'AUTO_ROLLBACK', defaultValue: true, description: '')
+  agent any
+
+  options {
+    disableConcurrentBuilds()
+    timestamps()
+    timeout(time: 30, unit: 'MINUTES')
   }
+
   environment {
-    REPO_URL      = 'https://github.com/sayogitasahoo2/docker.git'
-    JENKINS_IMAGE = 'sayogita/jenkins-devops:v2'
-    IMAGE_NAME    = 'docker.io/sayogitasahoo2/python-app'
+    REGISTRY_HOST  = 'docker.io'
+    IMAGE_NAME     = 'python-app'
+    GCP_PROJECT_ID = 'project-c36e7c59-bf2d-4942-8f5'
+    GKE_CLUSTER    = 'gke-jenkins'
+    GKE_LOCATION   = 'us-central1-a'
+    GKE_NAMESPACE  = 'jenkins-deploy'
+    GKE_DEPLOYMENT = 'python-app'
+    K8S_MANIFEST   = 'k8s/deployment.yaml'
   }
+
   stages {
     stage('Checkout') {
-      agent { docker { image "${env.JENKINS_IMAGE}" } }
       steps {
-        git branch: 'main', url: "${env.REPO_URL}"
-        sh '''
-          set -euo pipefail
-          TAG="${BUILD_NUMBER}-$(git rev-parse --short=7 HEAD)"
-          printf 'IMAGE_TAG=%s\nFULL_IMAGE=%s:%s\n' "$TAG" "${IMAGE_NAME}" "$TAG" > .build_meta
-        '''
+        git branch: 'main', url: 'https://github.com/sayogitasahoo2/docker.git'
       }
     }
-    stage('Build & Push (Kaniko)') {
-      agent { docker { image 'gcr.io/kaniko-project/executor:debug'; args '--entrypoint=""' } }
+
+    stage('Build & Push Python Image') {
       steps {
-        withCredentials([usernamePassword(credentialsId: 'dockerhub-creds', usernameVariable: 'U', passwordVariable: 'P')]) {
+        script {
+          env.GIT_SHORT_SHA = sh(script: 'git rev-parse --short HEAD', returnStdout: true).trim()
+          env.IMAGE_TAG     = "${env.BUILD_NUMBER}-${env.GIT_SHORT_SHA}"
+        }
+        withCredentials([
+          usernamePassword(
+            credentialsId: 'dockerhub-creds',
+            usernameVariable: 'REG_USER',
+            passwordVariable: 'REG_PASS'
+          )
+        ]) {
           sh '''
             set -euo pipefail
-            . ./.build_meta
-            mkdir -p /kaniko/.docker
-            AUTH=$(printf '%s:%s' "$U" "$P" | base64 | tr -d '\n')
-            printf '{"auths":{"https://index.docker.io/v1/":{"auth":"%s"}}}' "$AUTH" > /kaniko/.docker/config.json
-            /kaniko/executor --context="${WORKSPACE}/app" --dockerfile="${WORKSPACE}/app/Dockerfile" \
-              --destination="${FULL_IMAGE}" --destination="${IMAGE_NAME}:latest"
+            echo "$REG_PASS" | docker login "$REGISTRY_HOST" -u "$REG_USER" --password-stdin
+            FULL_IMAGE="${REGISTRY_HOST}/${REG_USER}/${IMAGE_NAME}:${IMAGE_TAG}"
+            docker build --pull -t "$FULL_IMAGE" .
+            docker push "$FULL_IMAGE"
           '''
         }
       }
-      post { always { sh 'rm -f /kaniko/.docker/config.json || true' } }
     }
-    stage('Approve Production Rollout') {
-      steps { timeout(time: 30, unit: 'MINUTES') { input message: 'Promote to production?', ok: 'Promote' } }
-    }
-    stage('Deploy & Rollback') {
-      agent { docker { image "${env.JENKINS_IMAGE}" } }
+
+    stage('Deploy Python App to GKE') {
       steps {
-        script {
-          def credId = (params.GCP_AUTH_MODE == 'WIF') ? 'jenkins-wif-creds' : 'gcp-sa-key'
-          withCredentials([file(credentialsId: credId, variable: 'CRED')]) {
-            try {
-              sh '''
-                set -euo pipefail
-                . ./.build_meta
-                export KUBECONFIG="${WORKSPACE}/.kube/config" CLOUDSDK_CONFIG="${WORKSPACE}/.gcloud"
-                mkdir -p "$(dirname "$KUBECONFIG")" "$CLOUDSDK_CONFIG"
-                if [ "${GCP_AUTH_MODE}" = "WIF" ]; then gcloud auth login --cred-file="$CRED" --quiet; else gcloud auth activate-service-account --key-file="$CRED"; fi
-                gcloud container clusters get-credentials "${GKE_CLUSTER}" --zone "${GKE_LOCATION}" --project "${GCP_PROJECT_ID}"
-                kubectl apply -n "${GKE_NAMESPACE}" -f k8s/
-                kubectl set image deployment/python-app python-app="${FULL_IMAGE}" -n "${GKE_NAMESPACE}"
-                kubectl rollout status deployment/python-app -n "${GKE_NAMESPACE}" --timeout=180s
-              '''
-            } catch (err) {
-              if (params.AUTO_ROLLBACK) {
-                sh 'export KUBECONFIG="${WORKSPACE}/.kube/config"; kubectl rollout undo deployment/python-app -n "${GKE_NAMESPACE}"'
-              }
-              throw err
-            }
-          }
+        withCredentials([
+          usernamePassword(
+            credentialsId: 'dockerhub-creds',
+            usernameVariable: 'REG_USER',
+            passwordVariable: 'REG_PASS'
+          ),
+          file(credentialsId: 'gke-kubeconfig', variable: 'KUBECONFIG'),
+          file(credentialsId: 'jenkins-wif-creds', variable: 'WIF_CREDS')
+        ]) {
+          sh '''
+            set -euo pipefail
+            export PATH="$PATH:/usr/lib/google-cloud-sdk/bin:/opt/google-cloud-sdk/bin"
+            export CLOUDSDK_CONFIG="${WORKSPACE}/.gcloud_deploy"
+            export CLOUDSDK_CORE_PROJECT="$GCP_PROJECT_ID"
+            export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+
+            mkdir -p "$CLOUDSDK_CONFIG"
+            chmod 700 "$CLOUDSDK_CONFIG"
+
+            # Authenticate non-interactively via Workload Identity Federation config
+            gcloud auth login --cred-file="$WIF_CREDS" --brief --quiet
+            gcloud auth list
+
+            kubectl config current-context
+            kubectl create namespace "$GKE_NAMESPACE" --dry-run=client -o yaml | kubectl apply -f -
+            kubectl apply -f "$K8S_MANIFEST" -n "$GKE_NAMESPACE"
+
+            FULL_IMAGE="${REGISTRY_HOST}/${REG_USER}/${IMAGE_NAME}:${IMAGE_TAG}"
+            kubectl set image "deployment/${GKE_DEPLOYMENT}" \
+              "${GKE_DEPLOYMENT}=${FULL_IMAGE}" \
+              -n "$GKE_NAMESPACE"
+
+            kubectl rollout status "deployment/${GKE_DEPLOYMENT}" \
+              -n "$GKE_NAMESPACE" \
+              --timeout=180s
+
+            kubectl get pods,svc,ingress -n "$GKE_NAMESPACE"
+          '''
         }
       }
     }
   }
+
   post {
     always {
-      node('built-in') {
-        sh 'rm -rf .kube .gcloud .build_meta || true'
-      }
+      sh '''
+        docker logout "$REGISTRY_HOST" >/dev/null 2>&1 || true
+        rm -rf .gcloud_deploy || true
+      '''
     }
   }
 }
